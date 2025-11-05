@@ -2,8 +2,57 @@ import cv2
 import numpy as np
 import requests
 import time
+import threading
+from collections import deque
 from tkinter import Tk, Toplevel, Label, LabelFrame, Scale, Button, DoubleVar, HORIZONTAL
 from PIL import Image, ImageTk
+
+class ThreadedCamera:
+    """Thread-based camera capture for minimal latency"""
+    def __init__(self, src):
+        self.src = src
+        self.cap = cv2.VideoCapture(src)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        
+        # Use deque with maxlen=1 to always keep only the latest frame
+        self.frame_queue = deque(maxlen=1)
+        self.stopped = False
+        self.lock = threading.Lock()
+        
+        # Start capture thread
+        self.thread = threading.Thread(target=self._update, daemon=True)
+        self.thread.start()
+        
+    def _update(self):
+        """Continuously grab frames in background thread"""
+        while not self.stopped:
+            if self.cap.isOpened():
+                # Grab and decode in one step
+                ret, frame = self.cap.read()
+                if ret:
+                    # Replace old frame with new one (deque maxlen=1 does this automatically)
+                    with self.lock:
+                        if len(self.frame_queue) > 0:
+                            self.frame_queue.clear()
+                        self.frame_queue.append(frame)
+            time.sleep(0.001)  # Very short sleep to prevent CPU spinning
+    
+    def read(self):
+        """Get the most recent frame"""
+        with self.lock:
+            if len(self.frame_queue) > 0:
+                return True, self.frame_queue[0]
+            return False, None
+    
+    def release(self):
+        """Stop the thread and release camera"""
+        self.stopped = True
+        self.thread.join(timeout=1.0)
+        self.cap.release()
+    
+    def isOpened(self):
+        """Check if camera is opened"""
+        return self.cap.isOpened()
 
 class AutonomousBlobTracker:
     def __init__(self, esp32_ip="192.168.4.1", root=None):
@@ -16,7 +65,7 @@ class AutonomousBlobTracker:
         self.upper_hsv = np.array([66, 146, 255])
 
         # Blob size limits (in pixels)
-        self.min_blob_area = 500
+        self.min_blob_area = 300
         self.max_blob_area = 50000
         
         # Tracking state
@@ -26,9 +75,9 @@ class AutonomousBlobTracker:
         
         # Control parameters
         self.dead_zone = 30  # Pixels from center where no movement needed
-        self.base_speed = 100  # Base motor speed (increased for faster response)
+        self.base_speed = 254  # Base motor speed (increased for faster response)
         self.max_speed = 255  # Maximum motor speed
-        self.min_motor_speed = 180  # Minimum motor speed
+        self.min_motor_speed = 254  # Minimum motor speed
         
         # Movement timing
         self.last_command_time = 0
@@ -40,217 +89,175 @@ class AutonomousBlobTracker:
         # HSV Finder window reference
         self.hsv_finder_window = None
         
+        # ESP32 connection status
+        self.esp32_connected = False
+        self.last_esp32_check = 0
+        self.esp32_check_interval = 5.0  # Check every 5 seconds
+        
         # ESP32 connection test
         self.test_connection()
         
     def test_connection(self):
-        """Test connection to ESP32"""
-        try:
-            response = requests.get(f"http://{self.esp32_ip}/", timeout=2)
-            if response.status_code == 200:
-                print("✓ Connected to ESP32 successfully!")
-                return True
-        except:
-            print("✗ Warning: Could not connect to ESP32")
-            print(f"  Make sure ESP32 is powered on and you're connected to WiFi: ESP32_Motor_Control")
-            print(f"  ESP32 IP should be: {self.esp32_ip}")
-        return False
+        """Test connection to ESP32 (non-blocking)"""
+        def _test():
+            try:
+                response = requests.get(f"http://{self.esp32_ip}/", timeout=1)
+                if response.status_code == 200:
+                    self.esp32_connected = True
+                    print("✓ Connected to ESP32 successfully!")
+                    return True
+            except:
+                self.esp32_connected = False
+                print("✗ Warning: Could not connect to ESP32")
+                print(f"  ESP32 IP: {self.esp32_ip}")
+                print("  Video will work fine, but motors won't respond until ESP32 is online")
+            return False
+        
+        # Run test in background thread
+        threading.Thread(target=_test, daemon=True).start()
     
     def send_motor_command(self, speed):
         """
-        Send movement command to ESP32
+        Send movement command to ESP32 (NON-BLOCKING)
         speed > 0: Move FORWARD (object is below center)
         speed < 0: Move BACKWARD (object is above center)
         speed = 0: STOP
         """
-        try:
-            # Both motors get same speed for linear movement
-            # Send commands in parallel for faster response
-            params_a = {'motor': 'A', 'speed': speed}
-            params_b = {'motor': 'B', 'speed': speed}
-            
-            requests.get(self.esp32_url, params=params_a, timeout=0.3)
-            requests.get(self.esp32_url, params=params_b, timeout=0.3)
-            return True
-        except:
-            return False
+        def _send_in_background():
+            try:
+                # Both motors get same speed for linear movement
+                params_a = {'motor': 'A', 'speed': speed}
+                params_b = {'motor': 'B', 'speed': speed}
+                
+                # Use very short timeout to fail fast if ESP32 is down
+                requests.get(self.esp32_url, params=params_a, timeout=0.1)
+                requests.get(self.esp32_url, params=params_b, timeout=0.1)
+            except:
+                pass  # Silently fail - don't block main thread
+        
+        # Send command in background thread (non-blocking)
+        threading.Thread(target=_send_in_background, daemon=True).start()
+        return True
     
     def open_hsv_finder(self):
-        """Open the HSV Range Finder window"""
-        # Check if window exists and is still valid
-        if self.hsv_finder_window is not None:
-            try:
-                if self.hsv_finder_window.winfo_exists():
-                    self.hsv_finder_window.lift()
-                    self.hsv_finder_window.focus()
-                    return
-                else:
-                    # Window was destroyed, reset reference
-                    self.hsv_finder_window = None
-            except:
-                # Window is invalid, reset reference
-                self.hsv_finder_window = None
-        
-        print("Opening HSV Range Finder...")
-        
-        # Create HSV Finder window
-        self.hsv_finder_window = Toplevel(self.root)
-        self.hsv_finder_window.geometry('910x600')
-        self.hsv_finder_window.title('HSV Range Finder')
-        self.hsv_finder_window.resizable(0, 0)
-        
-        # Initialize slider variables with current HSV values
-        l_h, l_s, l_v = DoubleVar(), DoubleVar(), DoubleVar()
-        u_h, u_s, u_v = DoubleVar(), DoubleVar(), DoubleVar()
-        
-        l_h.set(self.lower_hsv[0])
-        l_s.set(self.lower_hsv[1])
-        l_v.set(self.lower_hsv[2])
-        u_h.set(self.upper_hsv[0])
-        u_s.set(self.upper_hsv[1])
-        u_v.set(self.upper_hsv[2])
-        
-        # --- Camera Frames ---
-        mainCameraFrame = LabelFrame(self.hsv_finder_window, text='Main Camera')
-        mainCameraFrame.place(x=0, y=0)
-        vidLabel1 = Label(mainCameraFrame)
-        vidLabel1.configure(width=300, height=400)
-        vidLabel1.pack()
-        
-        contourCameraFrame = LabelFrame(self.hsv_finder_window, text='Result Camera')
-        contourCameraFrame.place(x=305, y=0)
-        vidLabel2 = Label(contourCameraFrame)
-        vidLabel2.configure(width=300, height=400)
-        vidLabel2.pack()
-        
-        outCameraFrame = LabelFrame(self.hsv_finder_window, text='Binary Mask')
-        outCameraFrame.place(x=600, y=0)
-        vidLabel3 = Label(outCameraFrame)
-        vidLabel3.configure(width=300, height=400)
-        vidLabel3.pack()
-        
-        # --- Slider Section ---
-        sliderFrame = LabelFrame(self.hsv_finder_window, text='HSV Range Adjustment')
-        sliderFrame.place(x=0, y=425)
-        
-        # Lower HSV sliders
-        Label(sliderFrame, text='Lower Hue:').grid(row=0, column=0)
-        lhSlider = Scale(sliderFrame, orient=HORIZONTAL, from_=0, to=179, variable=l_h)
-        lhSlider.grid(row=0, column=1)
-        
-        Label(sliderFrame, text='Lower Saturation:').grid(row=0, column=2)
-        lsSlider = Scale(sliderFrame, orient=HORIZONTAL, from_=0, to=255, variable=l_s)
-        lsSlider.grid(row=0, column=3)
-        
-        Label(sliderFrame, text='Lower Value:').grid(row=0, column=4)
-        lvSlider = Scale(sliderFrame, orient=HORIZONTAL, from_=0, to=255, variable=l_v)
-        lvSlider.grid(row=0, column=5)
-        
-        # Upper HSV sliders
-        Label(sliderFrame, text='Upper Hue:').grid(row=1, column=0)
-        uhSlider = Scale(sliderFrame, orient=HORIZONTAL, from_=0, to=179, variable=u_h)
-        uhSlider.grid(row=1, column=1)
-        
-        Label(sliderFrame, text='Upper Saturation:').grid(row=1, column=2)
-        usSlider = Scale(sliderFrame, orient=HORIZONTAL, from_=0, to=255, variable=u_s)
-        usSlider.grid(row=1, column=3)
-        
-        Label(sliderFrame, text='Upper Value:').grid(row=1, column=4)
-        uvSlider = Scale(sliderFrame, orient=HORIZONTAL, from_=0, to=255, variable=u_v)
-        uvSlider.grid(row=1, column=5)
-        
-        # --- Result Display Frame ---
-        resultFrame = LabelFrame(self.hsv_finder_window, text='Current HSV Values')
-        resultFrame.place(x=680, y=425)
-        
-        Label(resultFrame, text='Lower HSV').grid(row=0, column=0, columnspan=3)
-        lhShow = Label(resultFrame, text=str(int(l_h.get())), width=5)
-        lhShow.grid(row=1, column=0)
-        lsShow = Label(resultFrame, text=str(int(l_s.get())), width=5)
-        lsShow.grid(row=1, column=1)
-        lvShow = Label(resultFrame, text=str(int(l_v.get())), width=5)
-        lvShow.grid(row=1, column=2)
-        
-        Label(resultFrame, text='Upper HSV').grid(row=2, column=0, columnspan=3)
-        uhShow = Label(resultFrame, text=str(int(u_h.get())), width=5)
-        uhShow.grid(row=3, column=0)
-        usShow = Label(resultFrame, text=str(int(u_s.get())), width=5)
-        usShow.grid(row=3, column=1)
-        uvShow = Label(resultFrame, text=str(int(u_v.get())), width=5)
-        uvShow.grid(row=3, column=2)
-        
-        # Open camera for preview (try index 0, if busy try index 1)
-        cap_preview = cv2.VideoCapture(0)
-        if not cap_preview.isOpened():
-            print("Camera 0 busy, trying camera 1...")
-            cap_preview = cv2.VideoCapture(1)
-        
-        if not cap_preview.isOpened():
-            print("❌ Error: Could not open camera for HSV preview")
-            self.hsv_finder_window.destroy()
-            self.hsv_finder_window = None
+        """Open HSV Range Finder in a Toplevel window"""
+        # Check if window already exists
+        if hasattr(self, 'hsv_window') and self.hsv_window and self.hsv_window.winfo_exists():
+            self.hsv_window.lift()  # Bring to front if already open
             return
         
-        print("✓ HSV Finder camera opened successfully")
+        # Create new Toplevel window
+        self.hsv_window = Toplevel(self.root)
+        self.hsv_window.title("HSV Range Finder")
+        self.hsv_window.geometry("1200x600")
+        
+        # Get IP camera URL from user (with default)
+        from tkinter import simpledialog
+        camera_url =  "http://10.121.141.31:8080/video"
+        
+        # Open camera for HSV adjustment
+        print(f"🎥 Opening IP camera for HSV adjustment: {camera_url}")
+        hsv_cap = cv2.VideoCapture(camera_url)
+        
+        if not hsv_cap.isOpened():
+            print("❌ Error: Could not open IP camera for HSV adjustment")
+            from tkinter import messagebox
+            messagebox.showerror("Camera Error", "Could not connect to IP camera!")
+            self.hsv_window.destroy()
+            return
+        
+        # Optimize for low latency
+        hsv_cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        
+        # Create slider variables
+        l_h = DoubleVar(value=self.lower_hsv[0])
+        l_s = DoubleVar(value=self.lower_hsv[1])
+        l_v = DoubleVar(value=self.lower_hsv[2])
+        u_h = DoubleVar(value=self.upper_hsv[0])
+        u_s = DoubleVar(value=self.upper_hsv[1])
+        u_v = DoubleVar(value=self.upper_hsv[2])
+        
+        # Create frames for camera views
+        main_frame = LabelFrame(self.hsv_window, text='Main Camera')
+        main_frame.place(x=0, y=0)
+        vid_label1 = Label(main_frame, width=300, height=300)
+        vid_label1.pack()
+        
+        result_frame = LabelFrame(self.hsv_window, text='Result Camera')
+        result_frame.place(x=400, y=0)
+        vid_label2 = Label(result_frame, width=300, height=300)
+        vid_label2.pack()
+        
+        mask_frame = LabelFrame(self.hsv_window, text='Binary Mask')
+        mask_frame.place(x=800, y=0)
+        vid_label3 = Label(mask_frame, width=300, height=300)
+        vid_label3.pack()
+        
+        # Create slider frame
+        slider_frame = LabelFrame(self.hsv_window, text='HSV Range Adjustment')
+        slider_frame.place(x=50, y=320)
+        
+        # Lower HSV sliders
+        Label(slider_frame, text='Lower H:').grid(row=0, column=0)
+        Scale(slider_frame, from_=0, to=179, orient=HORIZONTAL, variable=l_h, length=150).grid(row=0, column=1)
+        Label(slider_frame, text='Lower S:').grid(row=1, column=0)
+        Scale(slider_frame, from_=0, to=255, orient=HORIZONTAL, variable=l_s, length=150).grid(row=1, column=1)
+        Label(slider_frame, text='Lower V:').grid(row=2, column=0)
+        Scale(slider_frame, from_=0, to=255, orient=HORIZONTAL, variable=l_v, length=150).grid(row=2, column=1)
+        
+        # Upper HSV sliders
+        Label(slider_frame, text='Upper H:').grid(row=0, column=2, padx=20)
+        Scale(slider_frame, from_=0, to=179, orient=HORIZONTAL, variable=u_h, length=150).grid(row=0, column=3)
+        Label(slider_frame, text='Upper S:').grid(row=1, column=2)
+        Scale(slider_frame, from_=0, to=255, orient=HORIZONTAL, variable=u_s, length=150).grid(row=1, column=3)
+        Label(slider_frame, text='Upper V:').grid(row=2, column=2)
+        Scale(slider_frame, from_=0, to=255, orient=HORIZONTAL, variable=u_v, length=150).grid(row=2, column=3)
         
         # Apply button
         def apply_hsv():
             self.lower_hsv = np.array([int(l_h.get()), int(l_s.get()), int(l_v.get())])
             self.upper_hsv = np.array([int(u_h.get()), int(u_s.get()), int(u_v.get())])
-            print(f"✓ Applied new HSV values:")
-            print(f"  Lower: {self.lower_hsv}")
-            print(f"  Upper: {self.upper_hsv}")
-            try:
-                cap_preview.release()
-            except:
-                pass
-            try:
-                self.hsv_finder_window.destroy()
-            except:
-                pass
-            self.hsv_finder_window = None
-            print("HSV Finder closed")
+            print(f"✓ HSV values applied: Lower {self.lower_hsv}, Upper {self.upper_hsv}")
+            hsv_cap.release()
+            self.hsv_window.destroy()
         
-        applyBtn = Button(resultFrame, text='Apply & Close', command=apply_hsv, 
-                         bg='#4CAF50', fg='white', font=('Arial', 12, 'bold'))
-        applyBtn.grid(row=4, column=0, columnspan=3, pady=10)
+        apply_btn = Button(self.hsv_window, text="Apply & Close", command=apply_hsv, 
+                          bg="#000000", fg='white', font=('Arial', 12, 'bold'), 
+                          padx=20, pady=10)
+        apply_btn.place(x=500, y=500)
         
-        # Update function for video feed
-        def update_hsv_preview():
-            try:
-                if self.hsv_finder_window is None or not self.hsv_finder_window.winfo_exists():
-                    return
-                
-                ret, frame = cap_preview.read()
-                if not ret:
-                    self.hsv_finder_window.after(10, update_hsv_preview)
-                    return
-            except:
+        # Update function for camera feed with LOW LATENCY
+        def update_hsv_frame():
+            if not self.hsv_window.winfo_exists():
+                hsv_cap.release()
                 return
             
-            # Update display labels
-            lhShow.configure(text=str(int(l_h.get())))
-            lsShow.configure(text=str(int(l_s.get())))
-            lvShow.configure(text=str(int(l_v.get())))
-            uhShow.configure(text=str(int(u_h.get())))
-            usShow.configure(text=str(int(u_s.get())))
-            uvShow.configure(text=str(int(u_v.get())))
+            # Use grab() and retrieve() for lower latency
+            hsv_cap.grab()
+            ret, frame = hsv_cap.retrieve()
             
-            # Get current slider values
-            lower_bound = np.array([l_h.get(), l_s.get(), l_v.get()])
-            upper_bound = np.array([u_h.get(), u_s.get(), u_v.get()])
+            if not ret:
+                self.hsv_window.after(10, update_hsv_frame)
+                return
             
-            # Convert frame to HSV and apply mask
+            # Resize for display
+            frame = cv2.resize(frame, (300, 300))
+            
+            # Get current HSV values
+            lower = np.array([int(l_h.get()), int(l_s.get()), int(l_v.get())])
+            upper = np.array([int(u_h.get()), int(u_s.get()), int(u_v.get())])
+            
+            # Apply HSV filter
             hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            mask = cv2.inRange(hsv, lower_bound, upper_bound)
-            filtered_frame = cv2.bitwise_and(frame, frame, mask=mask)
+            mask = cv2.inRange(hsv, lower, upper)
+            filtered = cv2.bitwise_and(frame, frame, mask=mask)
             
-            # Convert frames for display
+            # Convert to PhotoImage
             img1 = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             img1 = Image.fromarray(img1)
             img1 = ImageTk.PhotoImage(image=img1)
             
-            img2 = cv2.cvtColor(filtered_frame, cv2.COLOR_BGR2RGB)
+            img2 = cv2.cvtColor(filtered, cv2.COLOR_BGR2RGB)
             img2 = Image.fromarray(img2)
             img2 = ImageTk.PhotoImage(image=img2)
             
@@ -259,30 +266,25 @@ class AutonomousBlobTracker:
             img3 = ImageTk.PhotoImage(image=img3)
             
             # Update labels
-            vidLabel1.config(image=img1)
-            vidLabel1.image = img1
-            vidLabel2.config(image=img2)
-            vidLabel2.image = img2
-            vidLabel3.config(image=img3)
-            vidLabel3.image = img3
+            vid_label1.config(image=img1)
+            vid_label1.image = img1
+            vid_label2.config(image=img2)
+            vid_label2.image = img2
+            vid_label3.config(image=img3)
+            vid_label3.image = img3
             
-            self.hsv_finder_window.after(10, update_hsv_preview)
+            # Schedule next update
+            self.hsv_window.after(10, update_hsv_frame)
         
-        # Cleanup function
+        # Start updating
+        update_hsv_frame()
+        
+        # Handle window close
         def on_closing():
-            try:
-                cap_preview.release()
-            except:
-                pass
-            try:
-                self.hsv_finder_window.destroy()
-            except:
-                pass
-            self.hsv_finder_window = None
-            print("HSV Finder closed")
+            hsv_cap.release()
+            self.hsv_window.destroy()
         
-        self.hsv_finder_window.protocol("WM_DELETE_WINDOW", on_closing)
-        update_hsv_preview()
+        self.hsv_window.protocol("WM_DELETE_WINDOW", on_closing)
     
     def detect_blob(self, frame):
         """Detect the colored blob in the frame"""
@@ -398,6 +400,12 @@ class AutonomousBlobTracker:
         cv2.putText(frame, "Press 'a' to adjust HSV", (10, height - 50), 
                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
         
+        # Display ESP32 connection status
+        esp32_status = "ESP32: Connected" if self.esp32_connected else "ESP32: Disconnected"
+        status_color = (0, 255, 0) if self.esp32_connected else (0, 0, 255)
+        cv2.putText(frame, esp32_status, (width - 250, height - 20),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, status_color, 2)
+        
         # Draw direction indicator
         if "FORWARD" in command:
             cv2.arrowedLine(frame, (width - 50, height - 50), (width - 50, height - 100), 
@@ -415,10 +423,14 @@ def main():
     print("AUTONOMOUS BLOB TRACKER WITH ESP32 CONTROL")
     print("=" * 60)
     print("\n📋 SETUP INSTRUCTIONS:")
-    print("1. Power on your ESP32")
-    print("2. Connect to WiFi network: 'ESP32_Motor_Control'")
-    print("3. Password: '12345678'")
-    print("4. ESP32 IP Address: 192.168.4.1")
+    print("1. Connect all devices to WiFi: 'Subodh's S24'")
+    print("2. Start IP Camera Pro app on mobile")
+    print("3. Power on your ESP32 (it will auto-connect to the hotspot)")
+    print("\n⚡ LATENCY OPTIMIZATION:")
+    print("📱 In IP Camera Pro app, set:")
+    print("   - Resolution: 640x480 (NOT 1080p!)")
+    print("   - FPS: 15-20 (NOT 30!)")
+    print("   - Quality: Medium (50-70%)")
     print("\n🎮 CONTROLS:")
     print("  - 'a' - Open HSV adjustment window")
     print("  - 'q' - Quit program")
@@ -430,9 +442,16 @@ def main():
     print("  - Object in dead zone → Motors STOP")
     print("=" * 60)
     
-    esp32_ip = input("\nEnter ESP32 IP address (default: 192.168.4.1): ").strip()
+    # Get ESP32 IP address
+    esp32_ip = input("\nEnter ESP32 IP address (e.g., 10.121.141.xx): ").strip()
     if not esp32_ip:
-        esp32_ip = "192.168.4.1"
+        print("❌ Error: ESP32 IP address is required!")
+        return
+    
+    # Get IP Camera URL
+    camera_url = input("Enter IP Camera URL (default: http://10.121.141.31:8080/video): ").strip()
+    if not camera_url:
+        camera_url = "http://10.121.141.31:8080/video"
     
     # Initialize hidden Tkinter root window
     root = Tk()
@@ -441,19 +460,24 @@ def main():
     # Initialize tracker with root window
     tracker = AutonomousBlobTracker(esp32_ip, root)
     
-    # Open camera
-    cap = cv2.VideoCapture(0)
+    # Open IP camera stream with threaded capture
+    print(f"\n🎥 Connecting to IP camera: {camera_url}")
+    print("⚡ Using threaded capture for ultra-low latency...")
+    cap = ThreadedCamera(camera_url)
+    
+    # Wait a moment for first frame
+    time.sleep(0.5)
     
     if not cap.isOpened():
-        print("❌ Error: Could not open camera")
+        print("❌ Error: Could not connect to IP camera")
+        print("   Make sure:")
+        print("   1. IP Camera Pro app is running on mobile")
+        print("   2. Mobile and laptop are on same WiFi network")
+        print("   3. Camera URL is correct")
         return
     
-    # Set camera properties
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    cap.set(cv2.CAP_PROP_FPS, 30)
-    
-    print("\n✓ Camera opened successfully")
+    print("\n✓ IP Camera connected successfully")
+    print("✓ Threaded low-latency mode enabled")
     print("✓ System ready - Starting autonomous tracking...\n")
     print("💡 Press 'a' to open HSV calibration window")
     
@@ -462,10 +486,11 @@ def main():
     
     try:
         while True:
+            # Get latest frame from threaded camera
             ret, frame = cap.read()
-            if not ret:
-                print("Failed to grab frame")
-                break
+            
+            if not ret or frame is None:
+                continue  # Skip this iteration if no frame available
             
             # Detect blob and get mask
             mask = tracker.detect_blob(frame)
@@ -476,27 +501,33 @@ def main():
             # Calculate motor speed and command
             motor_speed, command = tracker.calculate_motor_speed(center, frame.shape)
             
-            # Send command to ESP32 (with rate limiting)
+            # Periodically check ESP32 connection (non-blocking)
+            if time.time() - tracker.last_esp32_check >= tracker.esp32_check_interval:
+                tracker.last_esp32_check = time.time()
+                tracker.test_connection()
+            
+            # Send command to ESP32 (non-blocking - won't affect video frame rate)
             current_time = time.time()
             if current_time - tracker.last_command_time >= tracker.command_interval:
-                if tracker.send_motor_command(motor_speed):
-                    tracker.last_command_time = current_time
+                tracker.send_motor_command(motor_speed)
+                tracker.last_command_time = current_time
             
             # Draw overlay with Adjust button
             frame = tracker.draw_overlay(frame, center, area, command, motor_speed)
             
-            # Show frames
+            # Show frame (only main window, not mask - saves processing)
             cv2.imshow('Autonomous Blob Tracker', frame)
             
-            # Update Tkinter event loop only if HSV finder is open
-            if tracker.hsv_finder_window is not None:
+            # Minimal wait time for responsiveness
+            key = cv2.waitKey(1) & 0xFF
+            
+            # Update Tkinter only if HSV finder is open (keeps UI responsive)
+            if hasattr(tracker, 'hsv_window') and tracker.hsv_window and tracker.hsv_window.winfo_exists():
                 try:
                     root.update()
                 except:
                     pass
             
-            # Handle key presses
-            key = cv2.waitKey(1) & 0xFF
             if key == ord('q'):
                 print("\nStopping motors and exiting...")
                 tracker.send_motor_command(0)
